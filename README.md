@@ -15,7 +15,7 @@ are handled in [`entrypoint.sh`](entrypoint.sh):
 
 | Gap | What the entrypoint does |
 |---|---|
-| NodeBB persists three separate paths (`/opt/config`, `public/uploads`, `build/`) and Railway gives a service one volume | Folds all three onto subdirectories of the volume and symlinks the image's baked paths at them |
+| NodeBB persists two paths (`/opt/config` and `public/uploads`) and Railway gives a service one volume | Folds both onto subdirectories of the volume and symlinks the image's baked paths at them |
 | The image runs as uid 1001 and never chowns a mount; Railway mounts volumes root-owned | Prepares the volume as root, then re-execs itself under `setpriv` as uid 1001 |
 | The stock entrypoint `exec`s the installer, so a first boot ends with the container exiting instead of serving | Runs `nodebb setup` non-interactively, then starts the forum in the same boot |
 | Configuration is written into `config.json` at install time and frozen there | Exports every setting as an `nconf` environment key, which takes precedence over the file, so a changed domain or rotated password applies on the next deploy |
@@ -79,8 +79,15 @@ Everything mutable lives under the volume:
 ```
 /data/config/    config.json, package.json + lockfile, secret, upgrade stamps
 /data/uploads/   avatars, attachments, category images
-/data/build/     compiled client assets
 ```
 
 Plugins installed from the admin panel are written into `/data/config/package.json`,
 so they are reinstalled automatically on the next container.
+
+`build/` is deliberately *not* on the volume. NodeBB links each plugin's static
+directory into `build/public/plugins/` with a relative symlink, so a `build/`
+that lives under `/data` makes every one of those links resolve against `/data`
+instead of `/usr/src/app`. The compiled bundles keep loading and only plugin
+assets 404 — theme fonts, the markdown stylesheet, the emoji table — which looks
+like a broken CDN rather than a misplaced directory. It is derived state, so it
+is compiled at boot instead; the pass takes a few seconds.

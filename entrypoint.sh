@@ -21,7 +21,7 @@ log() { echo "[railway] $*"; }
 # the image's baked paths are replaced with symlinks.
 # ---------------------------------------------------------------------------
 if [ "$(id -u)" = "0" ]; then
-	mkdir -p "$CONFIG_DIR" "$DATA_DIR/uploads" "$DATA_DIR/build"
+	mkdir -p "$CONFIG_DIR" "$DATA_DIR/uploads"
 
 	# Seed the volume with whatever the image ships under public/uploads the
 	# first time only; after that the volume is authoritative.
@@ -32,12 +32,20 @@ if [ "$(id -u)" = "0" ]; then
 	mkdir -p "$DATA_DIR/uploads/files" "$DATA_DIR/uploads/profile" \
 		"$DATA_DIR/uploads/category" "$DATA_DIR/uploads/system"
 
-	rm -rf "$APP_DIR/public/uploads" "$APP_DIR/build"
+	rm -rf "$APP_DIR/public/uploads"
 	ln -sfn "$DATA_DIR/uploads" "$APP_DIR/public/uploads"
-	ln -sfn "$DATA_DIR/build" "$APP_DIR/build"
 
-	chown -R "$NODEBB_UID:$NODEBB_GID" "$DATA_DIR"
-	chown -h "$NODEBB_UID:$NODEBB_GID" "$APP_DIR/public/uploads" "$APP_DIR/build"
+	# build/ deliberately stays in the container. NodeBB links each plugin's
+	# static directory into build/public/plugins/ with a *relative* symlink, so
+	# moving build/ onto the volume makes every one of those links resolve
+	# against /data instead of /usr/src/app: the compiled bundles still load and
+	# only plugin assets 404 — theme fonts, the markdown stylesheet, the emoji
+	# table — which reads as a broken CDN rather than a misplaced directory.
+	# It is derived state anyway, so it is rebuilt on each boot instead.
+	mkdir -p "$APP_DIR/build"
+
+	chown -R "$NODEBB_UID:$NODEBB_GID" "$DATA_DIR" "$APP_DIR/build"
+	chown -h "$NODEBB_UID:$NODEBB_GID" "$APP_DIR/public/uploads"
 	chown -R "$NODEBB_UID:$NODEBB_GID" "$APP_DIR/logs" 2>/dev/null || true
 
 	# setpriv keeps the environment, so HOME has to be stated explicitly or npm
@@ -164,7 +172,6 @@ if [ -n "${NODEBB_ADDITIONAL_PLUGINS:-}" ]; then
 			log "installing plugin $plugin"
 			npm install "$plugin" --no-audit --no-fund
 			needs_install=1
-			force_build=1
 		fi
 	done
 fi
@@ -223,13 +230,15 @@ if [ ! -f "$CONFIG" ]; then
 		exit 1
 	fi
 	md5sum install/package.json | cut -d' ' -f1 > "$CONFIG_DIR/install_hash.md5"
+	did_setup=1
 	log "setup complete"
 fi
 
 # ---------------------------------------------------------------------------
 # Upgrades and assets. A moved image tag changes install/package.json, which is
-# the signal to run NodeBB's own upgrade (schema migrations plus a rebuild).
-# build/ lives on the volume, so an unchanged image reuses the compiled assets.
+# the signal to run NodeBB's own upgrade — schema migrations plus a rebuild.
+# Otherwise the assets are compiled fresh, because build/ is not persisted and
+# because the active plugin and theme set lives in the database, not the image.
 # ---------------------------------------------------------------------------
 pkg_hash=$(md5sum install/package.json | cut -d' ' -f1)
 if [ "$pkg_hash" != "$(cat "$CONFIG_DIR/install_hash.md5" 2>/dev/null || true)" ]; then
@@ -242,9 +251,15 @@ if [ "$pkg_hash" != "$(cat "$CONFIG_DIR/install_hash.md5" 2>/dev/null || true)" 
 		log "upgrade attempt $attempt failed, retrying in 10s"
 		sleep 10
 	done
-elif [ "${force_build:-0}" = "1" ] || [ -z "$(ls -A build 2>/dev/null || true)" ]; then
+elif [ "${did_setup:-0}" != "1" ]; then
 	log "building assets"
-	./nodebb build --config="$CONFIG"
+	for attempt in $(seq 1 20); do
+		if ./nodebb build --config="$CONFIG"; then
+			break
+		fi
+		log "build attempt $attempt failed, retrying in 10s"
+		sleep 10
+	done
 fi
 
 log "starting NodeBB on port ${PORT:-4567} at $url"
